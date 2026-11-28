@@ -1,7 +1,7 @@
 {
   "name": "youta-ui",
   "private": true,
-  "version": "1.25.7",
+  "version": "1.26.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
