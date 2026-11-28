@@ -266,6 +266,9 @@ pub enum LocalBrowserError {
     /// The requested file action target is not a regular file.
     #[error("local file action target is not a regular file: `{0}`")]
     NotRegularFile(PathBuf),
+    /// The requested local file does not have a supported playable media extension.
+    #[error("local file is not a supported playable media type: `{0}`")]
+    NotPlayableMedia(PathBuf),
     /// The requested Trash target is neither a regular file nor a directory.
     #[error("local Trash target is not a regular file or directory: `{0}`")]
     NotTrashableEntry(PathBuf),
@@ -1078,6 +1081,39 @@ pub fn trash_local_entry<A: LocalFileActions + ?Sized>(
             path: path.to_owned(),
             source,
         })
+}
+
+/// Resolves an explicitly supplied local media file to its canonical path.
+///
+/// Unlike directory listings, an explicit startup or user-selected path may
+/// traverse symbolic links (for example `/tmp` on macOS or a symlinked media
+/// directory) before canonicalization. The canonical target itself must be an
+/// existing regular file whose extension is classified as playable media
+/// (audio, video, or tracker module).
+///
+/// # Errors
+///
+/// Returns [`LocalBrowserError::Inspect`] when the path cannot be inspected or
+/// canonicalized, [`LocalBrowserError::NotRegularFile`] for directories or
+/// special files, or [`LocalBrowserError::NotPlayableMedia`] for unsupported
+/// file types.
+pub fn resolve_playable_local_file(path: &Path) -> Result<PathBuf, LocalBrowserError> {
+    let canonical =
+        crate::fs_path::canonicalize(path).map_err(|source| LocalBrowserError::Inspect {
+            path: path.to_owned(),
+            source,
+        })?;
+    let metadata = fs::metadata(&canonical).map_err(|source| LocalBrowserError::Inspect {
+        path: canonical.clone(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(LocalBrowserError::NotRegularFile(canonical));
+    }
+    if !classify_local_file(&canonical).is_some_and(LocalEntryKind::is_playable) {
+        return Err(LocalBrowserError::NotPlayableMedia(canonical));
+    }
+    Ok(canonical)
 }
 
 fn validate_regular_file(path: &Path) -> Result<(), LocalBrowserError> {
@@ -2034,5 +2070,69 @@ mod tests {
             find_local_folder_cover(&album).expect("discover folder artwork"),
             Some(album.join("FOLDER.JPG"))
         );
+    }
+
+    #[test]
+    fn resolve_playable_local_file_accepts_audio_video_and_tracker_files() {
+        let fixture = Fixture::new();
+        for name in ["track.mp3", "song.FLAC", "clip.mp4", "module.mod"] {
+            let path = fixture.path().join(name);
+            write_file(&path, b"media");
+            assert_eq!(
+                resolve_playable_local_file(&path).expect("playable file"),
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_playable_local_file_rejects_missing_directories_and_non_playable_files() {
+        let fixture = Fixture::new();
+        let missing = fixture.path().join("missing.mp3");
+        assert!(matches!(
+            resolve_playable_local_file(&missing),
+            Err(LocalBrowserError::Inspect { .. })
+        ));
+
+        let fake_dir = fixture.path().join("folder.mp3");
+        fs::create_dir(&fake_dir).expect("create directory with media suffix");
+        assert!(matches!(
+            resolve_playable_local_file(&fake_dir),
+            Err(LocalBrowserError::NotRegularFile(path)) if path == fake_dir
+        ));
+
+        for name in ["notes.txt", "cover.jpg"] {
+            let path = fixture.path().join(name);
+            write_file(&path, b"non-playable");
+            assert!(matches!(
+                resolve_playable_local_file(&path),
+                Err(LocalBrowserError::NotPlayableMedia(actual)) if actual == path
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_playable_local_file_canonicalizes_symlinks_and_checks_target() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let real_audio = fixture.path().join("real.mp3");
+        write_file(&real_audio, b"audio");
+        let audio_link = fixture.path().join("alias.mp3");
+        symlink(&real_audio, &audio_link).expect("create audio symlink");
+        assert_eq!(
+            resolve_playable_local_file(&audio_link).expect("canonical target"),
+            real_audio
+        );
+
+        let secret = fixture.path().join("notes.txt");
+        write_file(&secret, b"text");
+        let disguised = fixture.path().join("disguised.mp3");
+        symlink(&secret, &disguised).expect("create non-playable symlink");
+        assert!(matches!(
+            resolve_playable_local_file(&disguised),
+            Err(LocalBrowserError::NotPlayableMedia(actual)) if actual == secret
+        ));
     }
 }

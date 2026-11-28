@@ -5319,6 +5319,9 @@ pub struct AppController {
     local_folder_size_pending: Option<PathBuf>,
     /// Child path reselected after an asynchronous move to its parent.
     pending_local_reselection: Option<(u64, PathBuf)>,
+    /// Startup local playback awaiting its folder listing for Autoplay continuation.
+    #[cfg(feature = "local-browser")]
+    pending_startup_local_autoplay: Option<(u64, MediaId)>,
     /// Saved Local row waiting for the initial listing that restores the waveform.
     #[cfg(feature = "waveform")]
     pending_restored_local_waveform_selection: Option<(u64, usize)>,
@@ -6827,6 +6830,8 @@ impl AppController {
             local_folder_size_queue: VecDeque::new(),
             local_folder_size_pending: None,
             pending_local_reselection: None,
+            #[cfg(feature = "local-browser")]
+            pending_startup_local_autoplay: None,
             #[cfg(feature = "waveform")]
             pending_restored_local_waveform_selection: None,
             #[cfg(any(
@@ -16379,6 +16384,10 @@ impl AppController {
         }
         self.invalidate_local_folder_sizes();
         self.pending_local_reselection = None;
+        #[cfg(feature = "local-browser")]
+        {
+            self.pending_startup_local_autoplay = None;
+        }
         self.local_listing = None;
         self.view.details = None;
         self.view.private_note_available = false;
@@ -16497,6 +16506,17 @@ impl AppController {
                     .map(|(_, child)| child);
                 self.local_listing = Some(listing);
                 self.sort_local_listing();
+                #[cfg(feature = "local-browser")]
+                if let Some((_, media_id)) = self
+                    .pending_startup_local_autoplay
+                    .take()
+                    .filter(|(pending_generation, _)| *pending_generation == generation)
+                    && self.playback_phase != PlaybackPhase::Idle
+                    && self.current_autoplay_origin.is_none()
+                    && self.current_media.as_ref() == Some(&media_id)
+                {
+                    self.current_autoplay_origin = self.local_browser_autoplay_origin(&media_id);
+                }
                 #[cfg(any(
                     feature = "local-move",
                     feature = "local-copy",
@@ -16534,6 +16554,10 @@ impl AppController {
             }
             Err(error) => {
                 self.pending_local_reselection = None;
+                #[cfg(feature = "local-browser")]
+                {
+                    self.pending_startup_local_autoplay = None;
+                }
                 self.local_listing = None;
                 if self.view.screen != Screen::Local {
                     return;
@@ -16585,6 +16609,10 @@ impl AppController {
             self.pending_restored_local_waveform_selection = None;
         }
         self.invalidate_local_folder_sizes();
+        #[cfg(feature = "local-browser")]
+        {
+            self.pending_startup_local_autoplay = None;
+        }
         self.pending_local_reselection = reselect_child
             .clone()
             .map(|child| (self.local_generation, child));
@@ -26193,6 +26221,25 @@ impl AppController {
     }
 
     /// Identifies the same-source cursor represented by a queue item.
+    /// Captures the playable continuation snapshot from the loaded Local folder.
+    fn local_browser_autoplay_origin(&self, media_id: &MediaId) -> Option<AutoplayOrigin> {
+        let listing = self.local_listing.as_ref()?;
+        let entries = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.kind.is_playable())
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>();
+        let index = entries
+            .iter()
+            .position(|path| local_path_matches_media_id(path, media_id))?;
+        Some(AutoplayOrigin::LocalBrowser {
+            directory: listing.path.clone(),
+            entries: entries.into(),
+            index,
+        })
+    }
+
     fn autoplay_origin_for_media(&self, media_id: &MediaId) -> Option<AutoplayOrigin> {
         #[cfg(feature = "vk")]
         if self.view.screen == Screen::Vk {
@@ -26275,23 +26322,8 @@ impl AppController {
                 }
             }
             Screen::Local => {
-                if let Some(listing) = self.local_listing.as_ref() {
-                    let entries = listing
-                        .entries
-                        .iter()
-                        .filter(|entry| entry.kind.is_playable())
-                        .map(|entry| entry.path.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(index) = entries
-                        .iter()
-                        .position(|path| local_path_matches_media_id(path, media_id))
-                    {
-                        return Some(AutoplayOrigin::LocalBrowser {
-                            directory: listing.path.clone(),
-                            entries: entries.into(),
-                            index,
-                        });
-                    }
+                if let Some(origin) = self.local_browser_autoplay_origin(media_id) {
+                    return Some(origin);
                 }
             }
             Screen::TrackerMusic => {
@@ -28360,11 +28392,82 @@ impl AppController {
         true
     }
 
+    /// Opens an explicitly supplied local media file in Local and starts playback.
+    ///
+    /// Unlike startup Web URLs, a positional local media file starts playback
+    /// immediately through the normal queue and playback backend while loading
+    /// its parent folder in the background with the file selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::local_browser::LocalBrowserError`] when `path` does not
+    /// resolve to an existing playable local regular file.
+    #[cfg(feature = "local-browser")]
+    pub fn play_local_file(
+        &mut self,
+        path: &Path,
+    ) -> Result<(), crate::local_browser::LocalBrowserError> {
+        let canonical = crate::local_browser::resolve_playable_local_file(path)?;
+        let parent = canonical.parent().map(Path::to_path_buf).ok_or_else(|| {
+            crate::local_browser::LocalBrowserError::NotRegularFile(canonical.clone())
+        })?;
+        let media = local_media_item_without_probe(canonical.clone());
+        let queue_item = queue_item_from_local(&media).map_err(|_| {
+            crate::local_browser::LocalBrowserError::NotRegularFile(canonical.clone())
+        })?;
+        let media_id = queue_item.media.id.clone();
+
+        self.transition_to_screen(Screen::Local);
+        self.browse_local_directory_with_reselection(parent, Some(canonical));
+        let browse_generation = self.local_generation;
+        self.refresh_selected_playlist_state();
+
+        self.play_queue_item(queue_item, false);
+        if self.playback_phase != PlaybackPhase::Idle
+            && self.current_media.as_ref() == Some(&media_id)
+            && self.current_autoplay_origin.is_none()
+        {
+            self.pending_startup_local_autoplay = Some((browse_generation, media_id));
+        }
+        Ok(())
+    }
+
     /// Switches top-level routes while accepting any already-applied local edit.
     ///
     /// Radio filtering is live, so leaving its editor keeps the visible query
     /// instead of restoring the snapshot captured when `/` was pressed.
     fn show_screen(&mut self, screen: Screen) {
+        if !self.transition_to_screen(screen) {
+            return;
+        }
+        self.populate_local_screen();
+        if screen == Screen::Search && !self.youtube_results.is_empty() {
+            self.request_visible_channel_subscriber_counts();
+            self.request_selected_details();
+        } else if screen == Screen::YouTubeMusic && !self.youtube_music_results.is_empty() {
+            self.request_selected_details();
+        } else if screen == Screen::YandexMusic {
+            #[cfg(feature = "yandex-music")]
+            if self.config.persistence.save_playback_history && self.yandex_music_rows.is_empty() {
+                self.open_yandex_music_home();
+            }
+        } else if screen == Screen::ApplePodcasts {
+            match self.apple_podcasts_route {
+                ApplePodcastsRoute::Shows if !self.apple_podcasts_results.is_empty() => {
+                    self.update_apple_podcasts_detail();
+                }
+                ApplePodcastsRoute::Episodes => self.update_apple_podcast_episode_detail(),
+                ApplePodcastsRoute::Direct => self.refresh_apple_direct_view(),
+                ApplePodcastsRoute::Shows => {}
+            }
+        } else if screen == Screen::LibriVox {
+            self.populate_librivox();
+        }
+        self.refresh_selected_playlist_state();
+    }
+
+    /// Transitions controller screen ownership without starting the destination's default load.
+    fn transition_to_screen(&mut self, screen: Screen) -> bool {
         self.cancel_youtube_channel_lookup();
         if screen == Screen::History && !self.config.persistence.save_playback_history {
             self.view.status_line = if std::env::var_os(SAVE_PLAYBACK_HISTORY_ENV).is_some() {
@@ -28374,7 +28477,7 @@ impl AppController {
             } else {
                 "Playback history is disabled; enable it in Preferences".to_owned()
             };
-            return;
+            return false;
         }
         self.abandon_youtube_channel_navigation();
         self.youtube_hashtag_history.clear();
@@ -28504,30 +28607,7 @@ impl AppController {
         self.view.details_scroll = 0;
         self.view.selected_detail_link = None;
         self.view.detail_link_reveal = None;
-        self.populate_local_screen();
-        if screen == Screen::Search && !self.youtube_results.is_empty() {
-            self.request_visible_channel_subscriber_counts();
-            self.request_selected_details();
-        } else if screen == Screen::YouTubeMusic && !self.youtube_music_results.is_empty() {
-            self.request_selected_details();
-        } else if screen == Screen::YandexMusic {
-            #[cfg(feature = "yandex-music")]
-            if self.config.persistence.save_playback_history && self.yandex_music_rows.is_empty() {
-                self.open_yandex_music_home();
-            }
-        } else if screen == Screen::ApplePodcasts {
-            match self.apple_podcasts_route {
-                ApplePodcastsRoute::Shows if !self.apple_podcasts_results.is_empty() => {
-                    self.update_apple_podcasts_detail();
-                }
-                ApplePodcastsRoute::Episodes => self.update_apple_podcast_episode_detail(),
-                ApplePodcastsRoute::Direct => self.refresh_apple_direct_view(),
-                ApplePodcastsRoute::Shows => {}
-            }
-        } else if screen == Screen::LibriVox {
-            self.populate_librivox();
-        }
-        self.refresh_selected_playlist_state();
+        true
     }
 
     /// Revokes an in-flight History replay after its visible row loses ownership.
@@ -48819,6 +48899,9 @@ mod tests {
     mod s3_upload_tests;
     #[path = "search_privacy.rs"]
     mod search_privacy_tests;
+    #[cfg(feature = "local-browser")]
+    #[path = "startup_local_file.rs"]
+    mod startup_local_file_tests;
     #[cfg(all(feature = "cmd", feature = "yt-dlp"))]
     #[path = "typed_prompt_tests.rs"]
     mod typed_prompt_tests;

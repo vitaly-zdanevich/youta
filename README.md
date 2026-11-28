@@ -110,7 +110,18 @@ The Local tab browses supported media and images in place. `Enter` opens a
 folder; `Esc` returns to its parent and reselects the folder just left.
 On a media file, `Enter` starts playback, or toggles pause like `Space` if
 that same file is already active. Selecting another file still starts it.
-`PageUp` / `PageDown` move by the visible Local page. Recursive folder sizes
+You can also start playback of a local audio, video, or tracker file directly
+from the command line:
+
+```sh
+youta file.mp3
+```
+
+This opens the TUI in Local with that file's folder loaded and the file
+selected, immediately starts playing it (resuming any saved position), and
+attaches the folder for Autoplay once the listing finishes. It cannot be
+combined with a subcommand and requires the `tui` and `local-browser` build
+features. `PageUp` / `PageDown` move by the visible Local page. Recursive folder sizes
 are enabled by default and calculated asynchronously, one folder at a time,
 without following symbolic links. `[Z]` cycles size sorting off, ascending,
 and descending; unknown sizes remain after known ones.
@@ -1254,6 +1265,8 @@ After installation, the current commands are:
 
 ```text
 youta                         # open the TUI
+youta FILE                    # open a local media file in Local and start playing it
+youta URL                     # open an HTTP(S) page in Web without starting playback
 youta tui                     # open the TUI explicitly
 youta search QUERY            # search videos with the configured YouTube provider
 youta search --channels QUERY # search channels with the configured YouTube provider

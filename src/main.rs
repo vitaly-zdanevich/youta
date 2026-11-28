@@ -17,6 +17,15 @@ use youta::providers::{SearchItem, SearchRequest, SearchTarget, configured_youtu
 #[cfg(feature = "summary")]
 use youta::video_summary::CodexVideoSummarizer;
 
+/// Explicit startup target supplied as a positional argument without a subcommand.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum StartupTarget {
+    /// Complete credential-free HTTP(S) URL to browse in the Web tab.
+    WebUrl(url::Url),
+    /// Supported local audio, video, or tracker file path to open and play in Local.
+    LocalFile(PathBuf),
+}
+
 /// Low-resource terminal `YouTube` audio player using `yt-dlp`.
 #[derive(Debug, Parser)]
 #[command(
@@ -35,9 +44,9 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     config_dir: Option<PathBuf>,
 
-    /// Open this HTTP(S) page in the Web tab without starting playback.
-    #[arg(value_name = "URL", value_parser = parse_startup_url)]
-    startup_url: Option<url::Url>,
+    /// Play this local media file in Local, or open an HTTP(S) page in Web without starting playback.
+    #[arg(value_name = "FILE_OR_URL", value_parser = startup_target_value_parser())]
+    startup_target: Option<StartupTarget>,
 
     /// Operation to run. With no command, Youta opens the terminal UI.
     #[command(subcommand)]
@@ -65,20 +74,71 @@ enum CliCommand {
     Extractors,
 }
 
-/// Keeps positional URL conflicts separate from globally reusable options.
+/// Keeps positional target conflicts separate from globally reusable options.
 fn parse_cli_from<I, T>(arguments: I) -> std::result::Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
     let cli = Cli::try_parse_from(arguments)?;
-    if cli.startup_url.is_some() && cli.command.is_some() {
+    if cli.startup_target.is_some() && cli.command.is_some() {
         return Err(Cli::command().error(
             clap::error::ErrorKind::ArgumentConflict,
-            "a startup URL cannot be combined with a subcommand",
+            "a startup file or URL cannot be combined with a subcommand",
         ));
     }
     Ok(cli)
+}
+
+/// Preserves exact non-UTF-8 Unix filenames while validating startup URLs and paths.
+fn startup_target_value_parser() -> clap::builder::ValueParser {
+    use clap::builder::TypedValueParser as _;
+
+    clap::builder::ValueParser::new(
+        clap::builder::OsStringValueParser::new().try_map(parse_startup_target),
+    )
+}
+
+/// Returns whether `text` begins with an RFC 3986 URL scheme followed by `://`.
+///
+/// Requiring `://` distinguishes URL schemes (`http://`, `file:///`, `ftp://`)
+/// from Windows drive prefixes (`C:\track.mp3`) and Unix filenames containing
+/// colons (`2026-11-28 14:20:00.mp3`).
+fn has_explicit_url_scheme(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once("://") else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+/// Parses one explicit local media file path or credential-free HTTP(S) URL.
+fn parse_startup_target(value: std::ffi::OsString) -> std::result::Result<StartupTarget, String> {
+    let invalid = || {
+        "enter a supported local media file path or a complete credential-free http:// or https:// URL"
+            .to_owned()
+    };
+    if value.is_empty() {
+        return Err(invalid());
+    }
+    if let Some(text) = value.to_str()
+        && has_explicit_url_scheme(text)
+    {
+        return parse_startup_url(text)
+            .map(StartupTarget::WebUrl)
+            .map_err(|_| invalid());
+    }
+    let path = PathBuf::from(value);
+    if youta::local_browser::classify_local_file(&path)
+        .is_some_and(youta::local_browser::LocalEntryKind::is_playable)
+    {
+        Ok(StartupTarget::LocalFile(path))
+    } else {
+        Err(invalid())
+    }
 }
 
 /// Parses one explicit HTTP(S) page without accepting browser credentials.
@@ -100,28 +160,74 @@ fn parse_startup_url(value: &str) -> std::result::Result<url::Url, String> {
     Ok(url)
 }
 
-/// Rejects unavailable URL startup before configuration or terminal side effects.
-fn ensure_startup_url_supported(startup_url: Option<&url::Url>) -> Result<()> {
-    if startup_url.is_some() {
-        if !cfg!(feature = "web-browser") {
-            bail!(
-                "opening a startup URL requires the `web-browser` feature; this build does not include Web browsing"
-            );
+/// Rejects unavailable startup targets before configuration or terminal side effects.
+fn ensure_startup_target_supported(startup_target: Option<&StartupTarget>) -> Result<()> {
+    match startup_target {
+        Some(StartupTarget::WebUrl(_)) => {
+            if !cfg!(feature = "web-browser") {
+                bail!(
+                    "opening a startup URL requires the `web-browser` feature; this build does not include Web browsing"
+                );
+            }
+            if !cfg!(feature = "tui") {
+                bail!(
+                    "opening a startup URL requires the `tui` feature; this build does not include the terminal UI"
+                );
+            }
         }
-        if !cfg!(feature = "tui") {
-            bail!(
-                "opening a startup URL requires the `tui` feature; this build does not include the terminal UI"
-            );
+        Some(StartupTarget::LocalFile(_)) => {
+            if !cfg!(feature = "local-browser") {
+                bail!(
+                    "playing a startup local file requires the `local-browser` feature; this build does not include Local browsing"
+                );
+            }
+            if !cfg!(feature = "tui") {
+                bail!(
+                    "playing a startup local file requires the `tui` feature; this build does not include the terminal UI"
+                );
+            }
         }
+        None => {}
     }
     Ok(())
 }
+
+/// User-facing startup file error printed directly without a crash report.
+#[derive(Debug)]
+struct StartupLocalFileError(youta::local_browser::LocalBrowserError);
+
+impl std::fmt::Display for StartupLocalFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for StartupLocalFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Canonicalizes and validates a startup local media file before opening state or the terminal.
+fn resolve_startup_target(target: Option<StartupTarget>) -> Result<Option<StartupTarget>> {
+    match target {
+        Some(StartupTarget::LocalFile(path)) => {
+            youta::local_browser::resolve_playable_local_file(&path)
+                .map(|canonical| Some(StartupTarget::LocalFile(canonical)))
+                .map_err(|error| anyhow::Error::new(StartupLocalFileError(error)))
+        }
+        other => Ok(other),
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if is_another_instance_error(&error) {
                 eprintln!("{ANOTHER_INSTANCE_MESSAGE}");
+            } else if let Some(startup_error) = error.downcast_ref::<StartupLocalFileError>() {
+                eprintln!("error: {startup_error}");
             } else {
                 let report = youta::diagnostics::DiagnosticReport::capture_error(
                     error.as_ref(),
@@ -205,7 +311,8 @@ fn run() -> Result<()> {
         print!("{}", youta::LICENSE_TEXT);
         return Ok(());
     }
-    ensure_startup_url_supported(cli.startup_url.as_ref())?;
+    ensure_startup_target_supported(cli.startup_target.as_ref())?;
+    let startup_target = resolve_startup_target(cli.startup_target)?;
     let config = if let Some(directory) = cli.config_dir {
         Config::load_from_dir(directory)
     } else {
@@ -214,7 +321,7 @@ fn run() -> Result<()> {
     .context("cannot load Youta configuration")?;
 
     match cli.command.unwrap_or(CliCommand::Tui) {
-        CliCommand::Tui => run_tui(config, cli.startup_url),
+        CliCommand::Tui => run_tui(config, startup_target),
         CliCommand::Search { query, channels } => run_search(&config, &query, channels),
         CliCommand::Doctor => run_doctor(&config),
         CliCommand::Config => {
@@ -226,7 +333,8 @@ fn run() -> Result<()> {
 }
 
 #[cfg(feature = "tui")]
-fn run_tui(config: Config, startup_url: Option<url::Url>) -> Result<()> {
+fn run_tui(config: Config, startup_target: Option<StartupTarget>) -> Result<()> {
+    use std::io::IsTerminal as _;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Arc, Mutex};
 
@@ -260,14 +368,25 @@ fn run_tui(config: Config, startup_url: Option<url::Url>) -> Result<()> {
         .git_commit_on_change
         .then(|| config.config_dir().to_path_buf());
     let mut controller = AppController::new(config, store, provider, playback_factory);
-    #[cfg(feature = "web-browser")]
-    if let Some(url) = startup_url {
-        controller
-            .open_web_url(url)
-            .context("cannot open the startup Web URL")?;
+    if std::io::stdout().is_terminal() {
+        match startup_target {
+            #[cfg(feature = "web-browser")]
+            Some(StartupTarget::WebUrl(url)) => {
+                controller
+                    .open_web_url(url)
+                    .context("cannot open the startup Web URL")?;
+            }
+            #[cfg(feature = "local-browser")]
+            Some(StartupTarget::LocalFile(path)) => {
+                controller
+                    .play_local_file(&path)
+                    .context("cannot play the startup local file")?;
+            }
+            #[cfg(not(all(feature = "web-browser", feature = "local-browser")))]
+            Some(_) => {}
+            None => {}
+        }
     }
-    #[cfg(not(feature = "web-browser"))]
-    let _ = startup_url;
     if let Some(error) = provider_startup_error {
         let report = DiagnosticReport::capture_error(
             &error,
@@ -392,7 +511,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[cfg(not(feature = "tui"))]
-fn run_tui(_config: Config, _startup_url: Option<url::Url>) -> Result<()> {
+fn run_tui(_config: Config, _startup_target: Option<StartupTarget>) -> Result<()> {
     bail!("this build does not include the `tui` feature")
 }
 
@@ -854,9 +973,18 @@ mod tests {
             vec!["youta", "tui", "https://example.com/"],
             vec!["youta", "https://example.com/", "https://second.example/"],
             vec!["youta", "https://example.com/", "search", "music"],
+            vec!["youta", "file.mp3", "tui"],
+            vec!["youta", "tui", "file.mp3"],
+            vec!["youta", "first.mp3", "second.mp3"],
+            vec!["youta", "file.mp3", "https://example.com/"],
             vec!["youta", "file:///etc/passwd"],
+            vec!["youta", "file:///tmp/file.mp3"],
             vec!["youta", "ftp://example.com/music/"],
+            vec!["youta", "ftp://example.com/file.mp3"],
             vec!["youta", "https://user:password@example.com/"],
+            vec!["youta", "https://user:password@example.com/file.mp3"],
+            vec!["youta", "notes.txt"],
+            vec!["youta", "cover.jpg"],
             vec!["youta", "not-a-url"],
         ] {
             assert!(
@@ -864,6 +992,61 @@ mod tests {
                 "{arguments:?}"
             );
         }
+    }
+
+    /// Supported local media file paths parse independently of HTTP(S) URLs.
+    #[test]
+    fn startup_local_file_cli_accepts_playable_paths_and_global_options() {
+        for path in [
+            "file.mp3",
+            "./file.MP3",
+            "../music/01 track.flac",
+            "/tmp/clip.mp4",
+            "demo.mod",
+            "2026-11-28 14:20:00.opus",
+            r"C:\Music\track.mp3",
+        ] {
+            let cli = super::parse_cli_from(["youta", path]).expect(path);
+            assert_eq!(
+                cli.startup_target,
+                Some(super::StartupTarget::LocalFile(std::path::PathBuf::from(
+                    path
+                )))
+            );
+            assert!(
+                super::parse_cli_from(["youta", "--config-dir", "/tmp/fixture", path]).is_ok(),
+                "{path}"
+            );
+            assert!(
+                super::parse_cli_from(["youta", path, "--license"]).is_ok(),
+                "{path}"
+            );
+        }
+
+        let dashed = super::parse_cli_from(["youta", "--", "-leading.mp3"]).expect("dashed path");
+        assert_eq!(
+            dashed.startup_target,
+            Some(super::StartupTarget::LocalFile(std::path::PathBuf::from(
+                "-leading.mp3"
+            )))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_local_file_cli_preserves_non_utf8_unix_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let raw = OsString::from_vec(b"/tmp/track-\xff.mp3".to_vec());
+        let cli = super::parse_cli_from([OsString::from("youta"), raw.clone()])
+            .expect("non-UTF-8 audio path");
+        assert_eq!(
+            cli.startup_target,
+            Some(super::StartupTarget::LocalFile(std::path::PathBuf::from(
+                raw
+            )))
+        );
     }
     #[test]
     fn doctor_checks_only_helpers_required_by_compiled_features() {

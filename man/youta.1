@@ -8,7 +8,7 @@ youta \- terminal audio player and subscription manager
 .SH SYNOPSIS
 .B youta
 .RI [ options ]
-.RI [ URL ]
+.RI [ FILE | URL ]
 .br
 .B youta
 .RI [ options ]
@@ -93,6 +93,20 @@ for its options.
 .TP
 .BR \-V , " \-\-version"
 Print the version.
+.TP
+.I FILE
+Open a supported local audio, video, or tracker file in the Local tab and start
+playing it immediately.
+The file's parent folder loads in the background with the file selected and
+attached for Autoplay continuation.
+Use
+.B \-\-
+before filenames beginning with a hyphen.
+A startup file cannot be combined with a subcommand and requires both the
+.B tui
+and
+.B local-browser
+build features.
 .TP
 .I URL
 Open a complete HTTP or HTTPS page in the Web tab without starting playback.
@@ -1417,6 +1431,12 @@ Open the terminal player:
 .PP
 .nf
 .B youta
+.fi
+.PP
+Play a local media file immediately in the Local tab:
+.PP
+.nf
+.B youta file.mp3
 .fi
 .PP
 Open a Web directory without starting playback:

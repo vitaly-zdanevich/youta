@@ -1201,3 +1201,147 @@ fn doctor_uses_configured_helpers_only_when_features_need_them() {
         assert!(stdout.contains("cava: skipped (ASCII visualizer feature omitted at build time)"));
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "tui",
+    feature = "local-browser",
+    feature = "backend-mpv"
+))]
+#[test]
+fn tui_startup_local_file_opens_local_and_launches_playback() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temporary = tempdir().expect("temporary directory");
+    let config_directory = temporary.path().join("configuration");
+    let media_directory = temporary.path().join("album");
+    let media_file = media_directory.join("file.mp3");
+    let helpers = temporary.path().join("helpers");
+    let transcript = temporary.path().join("typescript.txt");
+    let mpv_log = temporary.path().join("mpv-log.txt");
+    let launcher = temporary.path().join("launch-youta");
+    fs::create_dir(&media_directory).expect("media directory");
+    fs::write(&media_file, b"mock mp3 bytes").expect("media file");
+    fs::create_dir(&helpers).expect("helper directory");
+
+    let fake_mpv = helpers.join("mpv");
+    fs::write(
+        &fake_mpv,
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do\n\
+           case \"$arg\" in\n\
+             --input-ipc-server=*) printf 'playback-ipc\\n' >> \"$YOUTA_TEST_OPEN_LOG\" ;;\n\
+           esac\n\
+         done\n\
+         exit 1\n",
+    )
+    .expect("mock mpv");
+    fs::set_permissions(&fake_mpv, fs::Permissions::from_mode(0o700)).expect("mock mpv mode");
+
+    fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\n/bin/stty cols 120 rows 40\n\
+             cd {:?} || exit 1\n\
+             exec \"$YOUTA_TEST_BINARY\" --config-dir \"$YOUTA_TEST_CONFIG_DIR\" file.mp3\n",
+            media_directory
+        ),
+    )
+    .expect("launcher fixture");
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).expect("launcher mode");
+
+    let output = run_tui_session(
+        &launcher,
+        assert_cmd::cargo::cargo_bin!("youta"),
+        &config_directory,
+        &helpers,
+        &transcript,
+        &mpv_log,
+        None,
+        "unexpectedly",
+        &[(b"\x1b", 400), (b"q", 200)],
+    );
+
+    assert!(
+        output.status.success(),
+        "TUI process failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_for_helper_output(&mpv_log, "playback-ipc");
+    let terminal_output = fs::read_to_string(&transcript).expect("terminal transcript");
+    assert!(
+        terminal_output.contains("MP3"),
+        "Local Details must render the selected startup media file:\n{terminal_output}"
+    );
+    let config = youta::config::Config::for_dir(&config_directory);
+    let store = youta::persistence::StateStore::open(&config).expect("reopen state store");
+    let saved = store
+        .session()
+        .expect("saved session")
+        .expect("session persisted");
+    assert_eq!(saved.screen, youta::domain::Screen::Local);
+    assert_eq!(
+        saved.local_path.as_deref(),
+        Some(
+            fs::canonicalize(&media_directory)
+                .expect("canonical media directory")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+}
+
+#[cfg(all(
+    unix,
+    feature = "tui",
+    feature = "local-browser",
+    feature = "backend-mpv"
+))]
+#[test]
+fn startup_local_file_without_terminal_never_launches_playback() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temporary = tempdir().expect("temporary directory");
+    let config_directory = temporary.path().join("configuration");
+    fs::create_dir(&config_directory).expect("config directory");
+    let media_file = temporary.path().join("file.mp3");
+    fs::write(&media_file, b"mock mp3 bytes").expect("media file");
+    let mpv_log = temporary.path().join("mpv-playback.txt");
+    let fake_mpv = temporary.path().join("mock-mpv");
+    fs::write(
+        &fake_mpv,
+        format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in\n\
+                 --input-ipc-server=*) printf 'playback-ipc\\n' >> {:?} ;;\n\
+               esac\n\
+             done\n\
+             exit 1\n",
+            mpv_log
+        ),
+    )
+    .expect("mock mpv");
+    fs::set_permissions(&fake_mpv, fs::Permissions::from_mode(0o700)).expect("mock mpv mode");
+    fs::write(
+        config_directory.join("config.toml"),
+        format!(
+            "[providers]\nmpv_executable = {:?}\n",
+            fake_mpv.display().to_string()
+        ),
+    )
+    .expect("config fixture");
+
+    youta_command()
+        .args(["--config-dir"])
+        .arg(&config_directory)
+        .arg(&media_file)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("requires a terminal"));
+
+    assert!(
+        !mpv_log.exists(),
+        "non-terminal invocation must not spawn playback"
+    );
+}
